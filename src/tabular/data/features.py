@@ -257,3 +257,76 @@ class FeatureBuilder:
             if col in out.columns:
                 out[col] = self.oof_encoded[col].reindex(out.index).to_numpy()
         return out
+
+
+# Auxiliary table aggregation
+
+AUX_AGG_FILENAME = "aux_agg.parquet"
+
+# table name -> columns to aggregate (None = every numeric column)
+_AUX_TABLES: dict[str, list[str] | None] = {
+    "bureau": ["DAYS_CREDIT", "CREDIT_DAY_OVERDUE", "AMT_CREDIT_SUM", "AMT_CREDIT_SUM_DEBT"],
+    "bureau_balance": ["MONTHS_BALANCE"],
+    "previous_application": [
+        "AMT_APPLICATION",
+        "AMT_CREDIT",
+        "AMT_ANNUITY",
+        "DAYS_DECISION",
+        "CNT_PAYMENT",
+    ],
+    "POS_CASH_balance": ["MONTHS_BALANCE", "CNT_INSTALMENT", "SK_DPD"],
+    "installments_payments": ["AMT_INSTALMENT", "AMT_PAYMENT", "DAYS_ENTRY_PAYMENT"],
+    "credit_card_balance": ["AMT_BALANCE", "AMT_CREDIT_LIMIT_ACTUAL", "SK_DPD"],
+}
+
+
+def aggregate_auxiliary(config: Config) -> pd.DataFrame:
+    """Aggregate every auxiliary table to one row per SK_ID_CURR.
+
+    Each source table is grouped by SK_ID_CURR and summarised with count,
+    mean, max, min and sum on its chosen numeric columns. Output columns are
+    prefixed with the source table name so joins never collide. The result is
+    written to <processed_dir>/aux_agg.parquet and returned.
+    """
+    raw_dir = config.paths.raw_dir
+    out_path = config.paths.processed_dir / AUX_AGG_FILENAME
+
+    frames: list[pd.DataFrame] = []
+
+    for table, columns in _AUX_TABLES.items():
+        path = raw_dir / f"{table}.csv"
+        if not path.exists():
+            raise DataError(f"Auxiliary table not found: {path}")
+
+        df = pd.read_csv(path)
+        if "SK_ID_CURR" not in df.columns:
+            raise DataError(f"{table} has no SK_ID_CURR column")
+
+        use = columns or [
+            c for c in df.columns if c != "SK_ID_CURR" and pd.api.types.is_numeric_dtype(df[c])
+        ]
+        use = [c for c in use if c in df.columns]
+        if not use:
+            raise DataError(f"{table} has no numeric columns to aggregate")
+        stat_names: list[str] = ["count", "mean", "max", "min", "sum"]
+        agg = df.groupby("SK_ID_CURR")[use].agg(stat_names)  # type: ignore[arg-type]
+
+        new_columns: list[str] = [
+            f"{table}_{column}_{stat.upper()}" for column in use for stat in stat_names
+        ]
+
+        agg.columns = pd.Index(new_columns)
+
+        frames.append(agg.reset_index())
+
+        logger.info("Aggregated %s: %d rows -> %d features", table, len(df), agg.shape[1] - 1)
+
+    merged = frames[0]
+    for frame in frames[1:]:
+        merged = merged.merge(frame, on="SK_ID_CURR", how="outer")
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    merged.to_parquet(out_path, index=False)
+    logger.info("Wrote %s with shape %s", out_path, merged.shape)
+
+    return merged
