@@ -33,6 +33,7 @@ dev = [
     "ruff==0.7.4",
     "types-PyYAML==6.0.12.20240917",
     "mypy==1.13.0",
+    "pandas-stubs==2.2.3.241009",
     "pre-commit==4.0.1",
 ]
 
