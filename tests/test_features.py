@@ -25,6 +25,7 @@ from tabular.exceptions import DataError
 def _make_config(
     tmp_path: Path,
     target_encode_smoothing: float = 10.0,
+    numeric_impute_strategy: str = "median",
 ) -> Config:
     """Build a Config pointing every path at tmp_path."""
     paths = Paths(
@@ -48,7 +49,7 @@ def _make_config(
             random_state=42,
         ),
         features=FeatureConfig(
-            numeric_impute_strategy="median",
+            numeric_impute_strategy=numeric_impute_strategy,
             categorical_impute_value="missing",
             min_category_frequency=0.01,
             target_encode_smoothing=target_encode_smoothing,
@@ -80,6 +81,29 @@ def _train_frame() -> pd.DataFrame:
             "DAYS_LAST_PHONE_CHANGE": [-100, -200, -300, -400, -500, -600],
             "NAME_CONTRACT_TYPE": ["Cash", "Cash", "Revolving", "Revolving", "Cash", "Cash"],
             "CODE_GENDER": ["M", "F", "M", "F", "M", "F"],
+        }
+    )
+
+
+def _big_frame(n_per_class: int = 60) -> pd.DataFrame:
+    """A frame large enough for 5-fold stratified out-of-fold encoding."""
+    rows = n_per_class * 2
+    return pd.DataFrame(
+        {
+            "SK_ID_CURR": list(range(rows)),
+            "TARGET": [0] * n_per_class + [1] * n_per_class,
+            "AMT_CREDIT": [float(i) for i in range(rows)],
+            "AMT_INCOME_TOTAL": [100.0] * rows,
+            "AMT_ANNUITY": [10.0] * rows,
+            "AMT_GOODS_PRICE": [90.0] * rows,
+            "CNT_FAM_MEMBERS": [3.0] * rows,
+            "DAYS_BIRTH": [-10000 - i for i in range(rows)],
+            "DAYS_EMPLOYED": [-1000 - i for i in range(rows)],
+            "DAYS_REGISTRATION": [-500 - i for i in range(rows)],
+            "DAYS_ID_PUBLISH": [-200 - i for i in range(rows)],
+            "DAYS_LAST_PHONE_CHANGE": [-100 - i for i in range(rows)],
+            "NAME_CONTRACT_TYPE": ["Cash", "Revolving"] * n_per_class,
+            "CODE_GENDER": ["M", "F"] * n_per_class,
         }
     )
 
@@ -226,6 +250,37 @@ def test_fit_target_encoding_heavy_smoothing(tmp_path: Path) -> None:
     assert value == pytest.approx(0.5, abs=0.01)
 
 
+def test_fit_target_encoding_small_frame_uses_fewer_folds(tmp_path: Path) -> None:
+    builder = FeatureBuilder(_make_config(tmp_path))
+    builder._fit_target_encoding(_train_frame(), CATEGORICALS, "TARGET")
+    # 6 rows, 3 per class -> folds clamp to 3, OOF still runs.
+    assert not builder.oof_encoded.empty
+    assert set(builder.oof_encoded.columns) == set(CATEGORICALS)
+    assert len(builder.oof_encoded) == 6
+
+
+def test_fit_target_encoding_single_class_member_skips_oof(tmp_path: Path) -> None:
+    builder = FeatureBuilder(_make_config(tmp_path))
+    frame = pd.DataFrame(
+        {
+            "TARGET": [0, 0, 0, 1],
+            "NAME_CONTRACT_TYPE": ["Cash", "Cash", "Revolving", "Cash"],
+            "CODE_GENDER": ["M", "F", "M", "F"],
+        }
+    )
+    builder._fit_target_encoding(frame, CATEGORICALS, "TARGET")
+    # smallest class has 1 member -> folds = 1 -> below MIN_OOF_FOLDS.
+    assert builder.oof_encoded.empty
+    assert set(builder.target_maps) == set(CATEGORICALS)
+
+
+def test_fit_target_encoding_large_frame_builds_oof(tmp_path: Path) -> None:
+    builder = FeatureBuilder(_make_config(tmp_path))
+    builder._fit_target_encoding(_big_frame(), CATEGORICALS, "TARGET")
+    assert not builder.oof_encoded.empty
+    assert set(builder.oof_encoded.columns) == set(CATEGORICALS)
+
+
 def test_apply_target_encoding_replaces_categories(tmp_path: Path) -> None:
     builder = FeatureBuilder(_make_config(tmp_path))
     df = _train_frame()
@@ -280,6 +335,12 @@ def test_fit_records_numeric_medians(tmp_path: Path) -> None:
     builder.fit(_train_frame(), CATEGORICALS)
     assert "AMT_CREDIT" in builder.numeric_medians
     assert builder.numeric_medians["AMT_CREDIT"] == pytest.approx(350.0)
+
+
+def test_fit_unknown_impute_strategy_raises(tmp_path: Path) -> None:
+    builder = FeatureBuilder(_make_config(tmp_path, numeric_impute_strategy="mode"))
+    with pytest.raises(DataError, match="unknown numeric_impute_strategy"):
+        builder.fit(_train_frame(), CATEGORICALS)
 
 
 def test_transform_fills_nulls_with_fitted_median(tmp_path: Path) -> None:
@@ -338,3 +399,68 @@ def test_no_leakage_test_rows_do_not_change_maps(tmp_path: Path) -> None:
     before = dict(builder.target_maps["NAME_CONTRACT_TYPE"])
     builder.transform(_test_frame())
     assert builder.target_maps["NAME_CONTRACT_TYPE"] == before
+
+
+# leakage and config behaviour
+
+
+def test_target_encoding_is_out_of_fold(tmp_path: Path) -> None:
+    frame = _big_frame(n_per_class=60)
+    builder = FeatureBuilder(_make_config(tmp_path)).fit(frame, ["CODE_GENDER"])
+    encoded = builder.transform_train(frame)["CODE_GENDER"]
+    # In-sample encoding would give every "M" row exactly one value.
+    assert encoded[frame["CODE_GENDER"] == "M"].nunique() > 1
+
+
+def test_transform_train_matches_full_map_when_oof_skipped(tmp_path: Path) -> None:
+    frame = pd.DataFrame(
+        {
+            "TARGET": [0, 0, 0, 1],
+            "NAME_CONTRACT_TYPE": ["Cash", "Cash", "Revolving", "Cash"],
+            "CODE_GENDER": ["M", "F", "M", "F"],
+            "AMT_CREDIT": [100.0, 200.0, 300.0, 400.0],
+        }
+    )
+    builder = FeatureBuilder(_make_config(tmp_path)).fit(frame, CATEGORICALS)
+    assert builder.oof_encoded.empty
+    oof = builder.transform_train(frame)
+    full = builder.transform(frame)
+    pd.testing.assert_series_equal(oof["CODE_GENDER"], full["CODE_GENDER"])
+
+
+def test_rare_categories_collapse(tmp_path: Path) -> None:
+    frame = _big_frame(n_per_class=100)
+    frame["NAME_CONTRACT_TYPE"] = "common"
+    frame.loc[0, "NAME_CONTRACT_TYPE"] = "rare"
+    builder = FeatureBuilder(_make_config(tmp_path)).fit(frame, ["NAME_CONTRACT_TYPE"])
+    assert "rare" not in builder.target_maps["NAME_CONTRACT_TYPE"]
+
+
+def test_constant_columns_dropped(tmp_path: Path) -> None:
+    frame = _big_frame(n_per_class=60)
+    frame["CONST"] = 5
+    builder = FeatureBuilder(_make_config(tmp_path)).fit(frame, [])
+    assert "CONST" not in builder.feature_names
+
+
+def test_high_null_columns_dropped(tmp_path: Path) -> None:
+    frame = _big_frame(n_per_class=60)
+    frame["MOSTLY_NULL"] = np.nan
+    frame.loc[frame.index[:10], "MOSTLY_NULL"] = 1.0
+    builder = FeatureBuilder(_make_config(tmp_path)).fit(frame, [])
+    assert "MOSTLY_NULL" not in builder.feature_names
+
+
+def test_high_null_kept_when_below_threshold(tmp_path: Path) -> None:
+    frame = _big_frame(n_per_class=60)
+    frame["HALF_NULL"] = np.nan
+    frame.loc[frame.index[:60], "HALF_NULL"] = 1.0
+    builder = FeatureBuilder(_make_config(tmp_path)).fit(frame, [])
+    assert "HALF_NULL" in builder.feature_names
+
+
+def test_target_never_dropped_as_constant(tmp_path: Path) -> None:
+    frame = _big_frame(n_per_class=60)
+    frame["TARGET"] = 0
+    builder = FeatureBuilder(_make_config(tmp_path)).fit(frame, [])
+    assert "TARGET" not in builder.feature_names

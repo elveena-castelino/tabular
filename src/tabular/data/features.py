@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
+from sklearn.model_selection import StratifiedKFold
 
 from tabular.config import Config
 from tabular.exceptions import DataError
@@ -14,6 +15,7 @@ from tabular.logging import get_logger
 logger = get_logger(__name__)
 
 DAYS_PER_YEAR = 365.25
+MIN_OOF_FOLDS = 2
 
 
 @dataclass
@@ -22,10 +24,10 @@ class FeatureBuilder:
 
     config: Config
     numeric_medians: dict[str, float] = field(default_factory=dict)
-    category_frequencies: dict[str, float] = field(default_factory=dict)
     target_maps: dict[str, dict[str, float]] = field(default_factory=dict)
     global_mean: float = 0.0
     feature_names: list[str] = field(default_factory=list)
+    oof_encoded: pd.DataFrame = field(default_factory=pd.DataFrame)
     _fitted: bool = False
 
     # ---------- ratio features ----------
@@ -83,27 +85,105 @@ class FeatureBuilder:
         logger.info("added %d time features", added)
         return out
 
+    # ---------- column selection ----------
+
+    def _drop_high_null(self, df: pd.DataFrame, target: str) -> pd.DataFrame:
+        """Drop columns whose null fraction exceeds the configured threshold."""
+        threshold = self.config.features.drop_high_null_threshold
+        null_frac = df.isna().mean()
+        drop = [c for c in df.columns if c != target and null_frac[c] > threshold]
+        if drop:
+            logger.info("dropping %d high-null columns (>%.0f%%)", len(drop), threshold * 100)
+        return df.drop(columns=drop)
+
+    def _drop_constant(self, df: pd.DataFrame, target: str) -> pd.DataFrame:
+        """Drop zero-variance columns when configured to."""
+        if not self.config.features.drop_constant:
+            return df
+        keep = [c for c in df.columns if c == target or df[c].nunique(dropna=False) > 1]
+        dropped = len(df.columns) - len(keep)
+        if dropped:
+            logger.info("dropping %d constant columns", dropped)
+        return df[keep]
+
+    def _collapse_rare(self, df: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
+        """Map categories below the frequency floor to the impute value."""
+        floor = self.config.features.min_category_frequency
+        fill = self.config.features.categorical_impute_value
+        out = df.copy()
+        for col in columns:
+            freq = out[col].value_counts(normalize=True, dropna=False)
+            rare = freq[freq < floor].index
+            if len(rare):
+                out[col] = out[col].where(~out[col].isin(rare), fill)
+        return out
+
     # ---------- target encoding ----------
+
+    @staticmethod
+    def _smoothed_map(
+        df: pd.DataFrame,
+        col: str,
+        target: str,
+        global_mean: float,
+        smoothing: float,
+    ) -> dict[str, float]:
+        """Smoothed target mean per category, keyed by string."""
+        stats = df.groupby(col, dropna=False)[target].agg(["mean", "count"])
+        smoothed = (stats["mean"] * stats["count"] + global_mean * smoothing) / (
+            stats["count"] + smoothing
+        )
+        return {str(k): float(v) for k, v in smoothed.items()}
 
     def _fit_target_encoding(
         self,
         df: pd.DataFrame,
         columns: list[str],
         target: str,
+        n_folds: int = 5,
     ) -> None:
-        """Learn smoothed target means per category from train only."""
+        """Learn smoothed target means with out-of-fold encoding on train.
+
+        Stores a full-train map for transforming unseen frames, and an
+        out-of-fold encoded copy of train so training rows never see their
+        own target. Falls back to the full-train map when the frame is too
+        small to stratify.
+        """
         smoothing = self.config.features.target_encode_smoothing
         self.global_mean = float(df[target].mean())
 
         for col in columns:
-            stats = df.groupby(col, dropna=False)[target].agg(["mean", "count"])
-            smoothed = (stats["mean"] * stats["count"] + self.global_mean * smoothing) / (
-                stats["count"] + smoothing
-            )
-            self.target_maps[col] = {str(k): float(v) for k, v in smoothed.items()}
-            logger.debug("%s: learned %d target-encoded categories", col, len(smoothed))
+            self.target_maps[col] = self._smoothed_map(df, col, target, self.global_mean, smoothing)
 
-        logger.info("target encoding fitted on %d columns", len(columns))
+        smallest_class = int(df[target].value_counts().min()) if len(df) else 0
+        folds = min(n_folds, smallest_class)
+        if folds < MIN_OOF_FOLDS:
+            logger.warning(
+                "skipping out-of-fold encoding: smallest class has %d rows (need %d)",
+                smallest_class,
+                MIN_OOF_FOLDS,
+            )
+            self.oof_encoded = pd.DataFrame()
+            logger.info("target encoding fitted on %d columns (full map only)", len(columns))
+            return
+
+        oof = pd.DataFrame(index=df.index, columns=columns, dtype="float32")
+        skf = StratifiedKFold(
+            n_splits=folds,
+            shuffle=True,
+            random_state=self.config.data.random_state,
+        )
+        for train_idx, hold_idx in skf.split(df, df[target]):
+            fold = df.iloc[train_idx]
+            held = df.iloc[hold_idx]
+            for col in columns:
+                mapping = self._smoothed_map(fold, col, target, self.global_mean, smoothing)
+                oof.loc[held.index, col] = (
+                    held[col].astype(str).map(mapping).fillna(self.global_mean).astype("float32")
+                )
+
+        self.oof_encoded = oof
+        logger.info("target encoding fitted on %d columns (%d folds)", len(columns), folds)
 
     def _apply_target_encoding(self, df: pd.DataFrame) -> pd.DataFrame:
         """Replace categorical columns with their learned target means."""
@@ -123,13 +203,23 @@ class FeatureBuilder:
         if target not in df.columns:
             raise DataError(f"training frame has no target column '{target}'")
 
-        engineered = self._add_time_features(self._add_ratios(df))
-        present = [c for c in categorical_columns if c in engineered.columns]
+        frame = self._add_time_features(self._add_ratios(df))
+        frame = self._drop_high_null(frame, target)
+        frame = self._drop_constant(frame, target)
 
-        self._fit_target_encoding(engineered, present, target)
+        present = [c for c in categorical_columns if c in frame.columns]
+        frame = self._collapse_rare(frame, present)
 
-        numeric = [c for c in engineered.select_dtypes(include="number").columns if c != target]
-        self.numeric_medians = {c: float(engineered[c].median()) for c in numeric}
+        self._fit_target_encoding(frame, present, target)
+
+        numeric = [c for c in frame.select_dtypes(include="number").columns if c != target]
+        strategy = self.config.features.numeric_impute_strategy
+        if strategy == "median":
+            self.numeric_medians = {c: float(frame[c].median()) for c in numeric}
+        elif strategy == "mean":
+            self.numeric_medians = {c: float(frame[c].mean()) for c in numeric}
+        else:
+            raise DataError(f"unknown numeric_impute_strategy: {strategy}")
 
         self.feature_names = numeric + present
         self._fitted = True
@@ -137,20 +227,33 @@ class FeatureBuilder:
         return self
 
     def transform(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Apply the fitted pipeline to any frame."""
+        """Apply the fitted pipeline to any unseen frame."""
         if not self._fitted:
             raise DataError("FeatureBuilder.transform called before fit")
 
         out = self._add_time_features(self._add_ratios(df))
+        present = [c for c in self.target_maps if c in out.columns]
+        out = self._collapse_rare(out, present)
         out = self._apply_target_encoding(out)
 
-        for col, median in self.numeric_medians.items():
+        for col, value in self.numeric_medians.items():
             if col in out.columns:
-                out[col] = out[col].fillna(median).astype("float32")
+                out[col] = out[col].fillna(value).astype("float32")
 
         missing = [c for c in self.feature_names if c not in out.columns]
         if missing:
             raise DataError(f"transform is missing fitted features: {missing}")
 
         logger.info("transformed frame: %s", out.shape)
+        return out
+
+    def transform_train(self, df: pd.DataFrame) -> pd.DataFrame:
+        """Transform the training frame using its out-of-fold encodings."""
+        out = self.transform(df)
+        if self.oof_encoded.empty:
+            logger.warning("no out-of-fold encodings stored; using full-train map")
+            return out
+        for col in self.oof_encoded.columns:
+            if col in out.columns:
+                out[col] = self.oof_encoded[col].reindex(out.index).to_numpy()
         return out
