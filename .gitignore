@@ -16,11 +16,6 @@ __pycache__/
 *.egg-info/
 build/
 dist/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-.coverage
-htmlcov/
 
 # secrets
 kaggle.json
@@ -29,3 +24,17 @@ kaggle.json
 # os
 Thumbs.db
 .DS_Store
+
+# Hypothesis
+.hypothesis/
+
+# pytest
+.pytest_cache/
+.coverage
+htmlcov/
+
+# mypy
+.mypy_cache/
+
+# ruff
+.ruff_cache/
