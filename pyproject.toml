@@ -31,6 +31,7 @@ dev = [
     "pytest-mock==3.14.0",
     "hypothesis==6.115.6",
     "ruff==0.7.4",
+    "types-PyYAML==6.0.12.20240917",
     "mypy==1.13.0",
     "pre-commit==4.0.1",
 ]
@@ -63,7 +64,7 @@ module = [
     "seaborn.*",
     "missingno.*",
 ]
-follow_untyped_imports = true
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
