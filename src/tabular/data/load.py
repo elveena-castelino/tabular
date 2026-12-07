@@ -22,16 +22,30 @@ DAYS_PREFIXES = ("DAYS_",)
 RATE_PREFIXES = ("RATE_",)
 
 
-def build_dtype_map(columns: list[str], target: str | None = None) -> dict[str, str]:
-    """Infer a compact dtype for each column from its name.
+def build_dtype_map(
+    path: Path,
+    target: str | None = None,
+    sample_rows: int = 1000,
+) -> dict[str, str]:
+    """Infer a compact dtype for each column from a sample of real values.
 
-    The target column is excluded so it keeps pandas' natural integer type.
+    Name-based rules are kept for the Home Credit families (IDs, flags,
+    DAYS_, AMT_, RATE_) but only applied when the sampled column is
+    actually numeric. Text columns are left out so pandas infers them.
     """
+    sample = pd.read_csv(path, nrows=sample_rows, low_memory=False)
+
     dtypes: dict[str, str] = {}
-    for col in columns:
+    for col in sample.columns:
+        series = sample[col]
+        is_numeric = pd.api.types.is_numeric_dtype(series)
+
         if target is not None and col == target:
+            dtypes[col] = "int8"
+        elif not is_numeric:
+            # text or mixed: let pandas decide (object / category)
             continue
-        if col in ID_COLUMNS or col.endswith("_ID"):
+        elif col in ID_COLUMNS or col.endswith("_ID"):
             dtypes[col] = "int64"
         elif col.startswith(FLAG_PREFIXES):
             dtypes[col] = "int8"
@@ -39,8 +53,11 @@ def build_dtype_map(columns: list[str], target: str | None = None) -> dict[str, 
             dtypes[col] = "int32"
         elif col.startswith(AMOUNT_PREFIXES) or col.startswith(RATE_PREFIXES):
             dtypes[col] = "float32"
+        elif pd.api.types.is_integer_dtype(series):
+            dtypes[col] = "int32"
         else:
             dtypes[col] = "float32"
+
     return dtypes
 
 
@@ -69,13 +86,17 @@ def load_application(config: Config) -> tuple[pd.DataFrame, pd.DataFrame]:
     if target not in train_columns:
         raise DataError(f"target column '{target}' missing from {train_path}")
 
-    dtypes = build_dtype_map(train_columns, target=target)
-    test_only = [c for c in test_columns if c not in dtypes]
+    # Header parity: test must be exactly train minus the target.
+    train_features = set(train_columns) - {target}
+    test_only = sorted(set(test_columns) - train_features)
     if test_only:
         raise DataError(f"test file has columns absent from train: {test_only}")
 
-    train = read_csv_typed(train_path, dtypes=dtypes)
-    test = read_csv_typed(test_path, dtypes=dtypes)
+    train_dtypes = build_dtype_map(train_path, target=target)
+    test_dtypes = build_dtype_map(test_path)
+
+    train = read_csv_typed(train_path, dtypes=train_dtypes)
+    test = read_csv_typed(test_path, dtypes=test_dtypes)
 
     logger.info("train shape: %s", train.shape)
     logger.info("test shape: %s", test.shape)

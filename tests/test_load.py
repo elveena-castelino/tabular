@@ -71,40 +71,75 @@ def _write_csvs(config: Config, train: pd.DataFrame, test: pd.DataFrame) -> None
     test.to_csv(config.paths.raw_dir / config.data.test_file, index=False)
 
 
-def test_build_dtype_map_ids() -> None:
-    dtypes = build_dtype_map(["SK_ID_CURR", "SK_ID_BUREAU", "OTHER_ID"])
+def test_build_dtype_map_ids(tmp_path: Path) -> None:
+    path = _write_sample(
+        tmp_path,
+        "SK_ID_CURR,SK_ID_BUREAU,OTHER_ID\n" "1,10,100\n" "2,20,200\n",
+    )
+    dtypes = build_dtype_map(path)
     assert dtypes["SK_ID_CURR"] == "int64"
     assert dtypes["SK_ID_BUREAU"] == "int64"
     assert dtypes["OTHER_ID"] == "int64"
 
 
-def test_build_dtype_map_flags() -> None:
-    dtypes = build_dtype_map(["FLAG_OWN_CAR", "FLAG_OWN_REALTY"])
+def test_build_dtype_map_flags(tmp_path: Path) -> None:
+    path = _write_sample(
+        tmp_path,
+        "FLAG_OWN_CAR,FLAG_OWN_REALTY\n" "0,1\n" "1,1\n",
+    )
+    dtypes = build_dtype_map(path)
     assert dtypes["FLAG_OWN_CAR"] == "int8"
     assert dtypes["FLAG_OWN_REALTY"] == "int8"
 
 
-def test_build_dtype_map_amounts_and_rates() -> None:
-    dtypes = build_dtype_map(["AMT_INCOME_TOTAL", "RATE_INTEREST_PRIMARY"])
+def test_build_dtype_map_amounts_and_rates(tmp_path: Path) -> None:
+    path = _write_sample(
+        tmp_path,
+        "AMT_INCOME_TOTAL,RATE_INTEREST_PRIMARY\n" "1000.5,0.12\n" "2000.25,0.15\n",
+    )
+    dtypes = build_dtype_map(path)
     assert dtypes["AMT_INCOME_TOTAL"] == "float32"
     assert dtypes["RATE_INTEREST_PRIMARY"] == "float32"
 
 
-def test_build_dtype_map_days() -> None:
-    dtypes = build_dtype_map(["DAYS_BIRTH", "DAYS_EMPLOYED"])
+def test_build_dtype_map_days(tmp_path: Path) -> None:
+    path = _write_sample(
+        tmp_path,
+        "DAYS_BIRTH,DAYS_EMPLOYED\n" "-10000,-1000\n" "-12000,-2000\n",
+    )
+    dtypes = build_dtype_map(path)
     assert dtypes["DAYS_BIRTH"] == "int32"
     assert dtypes["DAYS_EMPLOYED"] == "int32"
 
 
-def test_build_dtype_map_default() -> None:
-    dtypes = build_dtype_map(["NAME_CONTRACT_TYPE"])
-    assert dtypes["NAME_CONTRACT_TYPE"] == "float32"
+def test_build_dtype_map_leaves_text_columns_out(tmp_path: Path) -> None:
+    path = _write_sample(
+        tmp_path,
+        "NAME_CONTRACT_TYPE,CODE_GENDER\n" "Cash loans,M\n" "Revolving loans,F\n",
+    )
+    dtypes = build_dtype_map(path)
+    assert "NAME_CONTRACT_TYPE" not in dtypes
+    assert "CODE_GENDER" not in dtypes
 
 
-def test_build_dtype_map_excludes_target() -> None:
-    dtypes = build_dtype_map(["TARGET", "AMT_CREDIT"], target="TARGET")
-    assert "TARGET" not in dtypes
+def test_build_dtype_map_excludes_target(tmp_path: Path) -> None:
+    path = _write_sample(
+        tmp_path,
+        "TARGET,AMT_CREDIT\n" "0,100.5\n" "1,200.25\n",
+    )
+    dtypes = build_dtype_map(path, target="TARGET")
+    assert dtypes["TARGET"] == "int8"
     assert dtypes["AMT_CREDIT"] == "float32"
+
+
+def test_build_dtype_map_integer_without_name_rule(tmp_path: Path) -> None:
+    path = _write_sample(
+        tmp_path,
+        "CNT_FAM_MEMBERS,OWN_CAR_AGE\n" "2,\n" "3,5.0\n",
+    )
+    dtypes = build_dtype_map(path)
+    assert dtypes["CNT_FAM_MEMBERS"] == "int32"
+    assert dtypes["OWN_CAR_AGE"] == "float32"
 
 
 def test_assert_column_parity_ok() -> None:
@@ -214,3 +249,10 @@ def test_load_application_test_only_column(tmp_path: Path) -> None:
     _write_csvs(config, train, test)
     with pytest.raises(DataError, match="absent from train"):
         load_application(config)
+
+
+def _write_sample(tmp_path: Path, text: str) -> Path:
+    """Write a small CSV and return its path."""
+    path = tmp_path / "sample.csv"
+    path.write_text(text, encoding="utf-8")
+    return path
