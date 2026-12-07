@@ -1,0 +1,31 @@
+# data
+data/
+!data/.gitkeep
+
+# models and artifacts
+models/
+reports/figures/
+*.pkl
+*.joblib
+*.parquet
+
+# python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# secrets
+kaggle.json
+.env
+
+# os
+Thumbs.db
+.DS_Store

@@ -1,0 +1,70 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tabular"
+version = "0.1.0"
+description = "End-to-end tabular prediction system for credit default risk"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy==2.1.3",
+    "pandas==2.2.3",
+    "pyarrow==18.1.0",
+    "scikit-learn==1.5.2",
+    "xgboost==2.1.3",
+    "lightgbm==4.5.0",
+    "optuna==4.1.0",
+    "shap==0.46.0",
+    "joblib==1.4.2",
+    "matplotlib==3.9.2",
+    "seaborn==0.13.2",
+    "missingno==0.5.2",
+    "pyyaml==6.0.2",
+    "mlkit",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==8.3.3",
+    "pytest-cov==6.0.0",
+    "pytest-mock==3.14.0",
+    "hypothesis==6.115.6",
+    "ruff==0.7.4",
+    "mypy==1.13.0",
+    "pre-commit==4.0.1",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tabular"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "N", "UP", "B", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src/tabular"]
+warn_unreachable = true
+
+[[tool.mypy.overrides]]
+module = [
+    "numpy.*",
+    "xgboost.*",
+    "lightgbm.*",
+    "shap.*",
+    "optuna.*",
+    "joblib.*",
+    "matplotlib.*",
+    "seaborn.*",
+    "missingno.*",
+]
+follow_untyped_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--cov=src/tabular --cov-report=term-missing --cov-fail-under=75"
